@@ -251,6 +251,18 @@ class BlockDiagonalCurvature(
             "fisher_curvature_prop", "ggn_exact", "ggn_curvature_prop",
             "fisher_empirical_direct", "fisher_empirical_direct_synced")
 
+  def accounts_for_unregistered_loss_terms(
+      self,
+      estimation_mode: str | None = None,
+  ) -> bool:
+    estimation_mode = estimation_mode or self.default_estimation_mode
+    if estimation_mode in (
+        "fisher_empirical_direct",
+        "fisher_empirical_direct_synced",
+    ):
+      return True
+    return super().accounts_for_unregistered_loss_terms(estimation_mode)
+
   def _check_finalized(self):
     if not self.finalized:
       raise ValueError("The estimator has not been finalized. Call `init` or "
@@ -798,13 +810,10 @@ class BlockDiagonalCurvature(
       if estimation_mode == "fisher_empirical_direct_synced":
         params_grad = utils.pmean_if_pmap(params_grad, pmap_axis_name)
 
-      # Since self.func should be normalized by batch_size, and the curvature
-      # block classes will normalize their statistics (which are 2nd-order stats
-      # of the gradients) by batch_size an additional time, the overall
-      # normalization will be batch_size**3. Thus, we need to multiply the
-      # gradients by sqrt(batch_size) here to correct for that.
-      params_grad = utils.scalar_mul(params_grad, jnp.sqrt(batch_size))
-
+      # Since self.func should already be normalized by batch_size, params_grad
+      # represents a single already-averaged gradient vector. We therefore pass
+      # batch_size=1 to _update_blocks so the curvature blocks do not divide
+      # their 2nd-order stats by batch_size an additional time.
       block_info = self._package_params_curvature_into_blocks_info(
           func_args[self.params_index], params_grad)
 
@@ -814,7 +823,7 @@ class BlockDiagonalCurvature(
           ema_old=ema_old,
           ema_new=ema_new,
           identity_weight=identity_weight,
-          batch_size=batch_size,  # pyrefly: ignore[bad-argument-type]
+          batch_size=1,
       )
 
     elif estimation_mode in ("fisher_curvature_prop", "ggn_curvature_prop"):

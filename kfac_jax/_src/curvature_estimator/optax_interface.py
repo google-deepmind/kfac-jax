@@ -78,12 +78,12 @@ class OptaxPreconditioner:
     Args:
       value_func: Callable. The function should return the value of the loss to
         be optimized.
-      l2_reg: Scalar. Set this value to tell the optimizer what L2
-        regularization coefficient you are using (if any). Note the coefficient
-        appears in the regularizer as ``coeff / 2 * sum(param**2)``. This adds
-        an additional diagonal term to the curvature and hence will affect the
-        quadratic model when using adaptive damping. Note that the user is still
-        responsible for adding regularization to the loss. (Default: ``0.``)
+      l2_reg: Scalar. The value of the L2 regularization coefficient as
+        appearing in the regularizer as ``coeff / 2 * sum(param**2)``. Note that
+        you must still include the L2 regularization term in your loss function
+        explicitly. This argument is only used to tell the optimizer about the
+        presence of L2 regularization, which is needed for certain computations.
+        (Default: 0.0)
       damping: Scalar. The fixed damping that will be used throughput the
         lifespan of Preconditioner. (Default: ``None``)
       damping_schedule: Callable. A schedule for the damping. This should take
@@ -237,11 +237,15 @@ class OptaxPreconditioner:
   def get_identity_weight(
       self, state: OptaxPreconditionState
   ) -> Array | float:
+    """Returns the identity weight to pass to the curvature estimator."""
 
     damping = self._damping
 
     if damping is None:
       damping = self._damping_schedule(state.count)  # pyrefly: ignore[bad-argument-count, not-callable]
+
+    if self._estimator.accounts_for_unregistered_loss_terms():
+      return damping
 
     return damping + self._l2_reg
 

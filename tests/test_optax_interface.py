@@ -151,6 +151,101 @@ class TestOptaxPreconditioner(parameterized.TestCase):
       d = d + block.shape[0]
     self.assertEqual(d, full_matrix.shape[0])
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fisher_empirical_direct",
+          estimation_mode="fisher_empirical_direct",
+          expect_l2_in_identity_weight=False,
+      ),
+      dict(
+          testcase_name="fisher_empirical_direct_synced",
+          estimation_mode="fisher_empirical_direct_synced",
+          expect_l2_in_identity_weight=False,
+      ),
+      dict(
+          testcase_name="fisher_empirical",
+          estimation_mode="fisher_empirical",
+          expect_l2_in_identity_weight=True,
+      ),
+      dict(
+          testcase_name="ggn_curvature_prop",
+          estimation_mode="ggn_curvature_prop",
+          expect_l2_in_identity_weight=True,
+      ),
+  )
+  def test_l2_reg_identity_weight(
+      self,
+      estimation_mode: str,
+      expect_l2_in_identity_weight: bool,
+  ):
+    """Tests L2 reg exclusion from OptaxPreconditioner identity_weight."""
+    l2_reg = 10.0
+    damping = 1e-1
+
+    def model_fn(params, data):
+      x, y = data["x"], data["y"]
+      logits = x @ params["w"] + params["b"]
+      kfac_jax.register_squared_error_loss(logits, y, weight=0.5)
+      data_loss = 0.5 * jnp.mean(jnp.sum((logits - y) ** 2, axis=-1))
+      return data_loss + 0.5 * l2_reg * kfac_jax.utils.squared_norm(params)
+
+    rng = jax.random.PRNGKey(0)
+    data = {
+        "x": jax.random.normal(jax.random.PRNGKey(1), (4, 3)),
+        "y": jax.random.normal(jax.random.PRNGKey(2), (4, 2)),
+    }
+    params = {
+        "w": jax.random.normal(jax.random.PRNGKey(3), (3, 2)),
+        "b": jax.random.normal(jax.random.PRNGKey(4), (2,)),
+    }
+    func_args = (params, data)
+
+    precon = kfac_jax.OptaxPreconditioner(
+        value_func=model_fn,
+        l2_reg=l2_reg,
+        damping=damping,
+        estimation_mode=estimation_mode,
+        layer_tag_to_block_ctor=dict(dense=kfac_jax.NaiveFull),
+        inverse_update_period=2,
+        pmap_axis_name=None,  # pyrefly: ignore[bad-argument-type]
+    )
+    state = precon.init(func_args=func_args, rng=rng)
+
+    expected_identity_weight = (
+        l2_reg + damping if expect_l2_in_identity_weight else damping
+    )
+    np.testing.assert_allclose(
+        precon.get_identity_weight(state), expected_identity_weight, rtol=1e-6
+    )
+
+    # Also check with a damping_schedule instead of fixed damping.
+    precon_sched = kfac_jax.OptaxPreconditioner(
+        value_func=model_fn,
+        l2_reg=l2_reg,
+        damping_schedule=lambda step: damping,
+        estimation_mode=estimation_mode,
+        layer_tag_to_block_ctor=dict(dense=kfac_jax.NaiveFull),
+        pmap_axis_name=None,  # pyrefly: ignore[bad-argument-type]
+    )
+    state_sched = precon_sched.init(func_args=func_args, rng=rng)
+    np.testing.assert_allclose(
+        precon_sched.get_identity_weight(state_sched),
+        expected_identity_weight,
+        rtol=1e-6,
+    )
+
+    state = precon.maybe_update(state=state, func_args=func_args, rng=rng)
+    grads = jax.grad(model_fn)(params, data)
+    precon_grads = precon.apply(grads, state)
+
+    if not expect_l2_in_identity_weight:
+      expected_precon = kfac_jax.utils.scalar_div(
+          grads, kfac_jax.utils.squared_norm(grads) + expected_identity_weight
+      )
+      self.assert_trees_all_close(
+          precon_grads, expected_precon, rtol=1e-4, atol=1e-4
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

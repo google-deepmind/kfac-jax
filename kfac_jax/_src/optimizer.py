@@ -242,12 +242,12 @@ class Optimizer(utils.WithStagedMethods):
         normalization, such as by the sequence length, is up to the user, but
         must by properly reported in the loss registration (by setting the
         ``weight`` arguments in the loss registration functions.)
-      l2_reg: Scalar. Set this value to tell the optimizer what L2
-        regularization coefficient you are using (if any). Note the coefficient
-        appears in the regularizer as ``coeff / 2 * sum(param**2)``. This adds
-        an additional diagonal term to the curvature and hence will affect the
-        quadratic model when using adaptive damping. Note that the user is still
-        responsible for adding regularization to the loss.
+      l2_reg: Scalar. The value of the L2 regularization coefficient as
+        appearing in the regularizer as ``coeff / 2 * sum(param**2)``. Note that
+        you must still include the L2 regularization term in your loss function
+        explicitly. This argument is only used to tell the optimizer about the
+        presence of L2 regularization, which is needed for certain computations.
+        (Default: ``0.0``)
       regularized_params_mask: A tree with the same structure as (or a prefix
         of) the params PyTree, or a Callable that returns such a pytree given
         the params. The leaves should be booleans, ``True`` for leaves/subtrees
@@ -665,6 +665,20 @@ class Optimizer(utils.WithStagedMethods):
   def _mat_type_for_exact_quad_model(self) -> str:
     return self._exact_quad_model_matrix_type
 
+  @property
+  def _estimator_accounts_for_l2_reg(self) -> bool:
+    """Whether the estimator already accounts for L2 regularization."""
+    return self._estimator.accounts_for_unregistered_loss_terms()
+
+  def _get_estimator_identity_weight(
+      self,
+      precon_damping: Numeric,
+  ) -> Numeric:
+    """Returns the identity weight to pass to the curvature estimator."""
+    if self._estimator_accounts_for_l2_reg:
+      return precon_damping
+    return self._l2_reg + precon_damping
+
   def _should_update_damping(self, step_counter: int) -> bool:
     """Whether at the current step the optimizer should update the damping."""
     return ((step_counter + 1) % self._damping_adaptation_interval == 0) and (
@@ -845,7 +859,7 @@ class Optimizer(utils.WithStagedMethods):
         state=estimator_state,
         ema_old=ema_old,
         ema_new=ema_new,
-        identity_weight=self._l2_reg + precon_damping,
+        identity_weight=self._get_estimator_identity_weight(precon_damping),
         # Note that the batch is always the last entry of FuncArgsVariantsdef
         batch_size=self._batch_size_extractor(func_args[-1]),
         rng=rng,
@@ -896,7 +910,7 @@ class Optimizer(utils.WithStagedMethods):
         self._should_update_inverse_cache(state),
         functools.partial(
             self._estimator.update_cache,
-            identity_weight=self._l2_reg + precon_damping,
+            identity_weight=self._get_estimator_identity_weight(precon_damping),
             exact_powers=self._exact_powers_to_cache,
             approx_powers=self._approx_powers_to_cache,
             eigenvalues=False,
@@ -921,7 +935,7 @@ class Optimizer(utils.WithStagedMethods):
     return self._estimator.multiply_matpower(
         state=state.estimator_state,
         parameter_structured_vector=grads,
-        identity_weight=self._l2_reg + precon_damping,
+        identity_weight=self._get_estimator_identity_weight(precon_damping),
         power=self._precon_power,
         exact_power=self._use_exact_inverses,
         use_cached=self._use_cached_inverses,
@@ -1682,10 +1696,20 @@ class Optimizer(utils.WithStagedMethods):
 
     c_vectors = [c_times_v(v_i) for v_i in vectors]
 
-    return (utils.symmetric_matrix_inner_products(c_vectors, vectors),
-            utils.matrix_of_inner_products(vectors),
-            utils.matrix_of_inner_products(vectors),
-            utils.vector_of_inner_products(grads, vectors))
+    damping_matrix = utils.matrix_of_inner_products(vectors)
+    if self._estimator_accounts_for_l2_reg:
+      # Zero out R so _solve_quad_model does not add l2_reg a second time on
+      # top of the curvature estimate.
+      reg_matrix = jnp.zeros_like(damping_matrix)
+    else:
+      reg_matrix = damping_matrix
+
+    return (
+        utils.symmetric_matrix_inner_products(c_vectors, vectors),
+        damping_matrix,
+        reg_matrix,
+        utils.vector_of_inner_products(grads, vectors),
+    )
 
   def _evaluate_quadratic_model(
       self,

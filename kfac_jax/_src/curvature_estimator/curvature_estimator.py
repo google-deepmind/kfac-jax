@@ -118,6 +118,33 @@ class CurvatureEstimator(Generic[StateType], utils.Finalizable):
     idx = self.default_estimation_mode.index("_")
     return self.default_estimation_mode[:idx]
 
+  def accounts_for_unregistered_loss_terms(
+      self,
+      estimation_mode: str | None = None,
+  ) -> bool:
+    """Whether curvature estimation accounts for unregistered loss terms.
+
+    Unregistered loss terms include terms such as L2 regularization added
+    directly to ``func`` without a loss tag. When this returns ``True``,
+    callers (such as optimizers) should not separately add ``l2_reg`` to
+    ``identity_weight`` for curvature estimator operations.
+
+    Args:
+      estimation_mode: The estimation mode to check. If ``None``, uses
+        ``self.default_estimation_mode``.
+
+    Returns:
+      Whether the given estimation mode accounts for unregistered loss terms
+      in ``func``.
+    """
+    estimation_mode = estimation_mode or self.default_estimation_mode
+    if estimation_mode not in self.valid_estimation_modes:
+      raise ValueError(
+          f"Unsupported estimation mode: {estimation_mode}. This class "
+          f"currently only supports ones in {self.valid_estimation_modes}."
+      )
+    return False
+
   @property
   @abc.abstractmethod
   def valid_estimation_modes(self) -> tuple[str, ...]:

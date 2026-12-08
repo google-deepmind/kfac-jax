@@ -14,6 +14,7 @@
 """Testing functionalities of the curvature estimation."""
 import functools
 from typing import Callable, Mapping
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -763,6 +764,186 @@ class TestEstimator(parameterized.TestCase):
     self.assertIsNotNone(new_params)
     self.assertIsNotNone(new_opt_state)
     self.assertIsNotNone(stats)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="fisher_empirical_direct",
+          estimation_mode="fisher_empirical_direct",
+          expect_l2_in_identity_weight=False,
+      ),
+      dict(
+          testcase_name="fisher_empirical_direct_synced",
+          estimation_mode="fisher_empirical_direct_synced",
+          expect_l2_in_identity_weight=False,
+      ),
+      dict(
+          testcase_name="fisher_empirical",
+          estimation_mode="fisher_empirical",
+          expect_l2_in_identity_weight=True,
+      ),
+      dict(
+          testcase_name="ggn_curvature_prop",
+          estimation_mode="ggn_curvature_prop",
+          expect_l2_in_identity_weight=True,
+      ),
+  )
+  def test_optimizer_l2_reg_identity_weight(
+      self,
+      estimation_mode: str,
+      expect_l2_in_identity_weight: bool,
+  ):
+    """Tests L2 reg is not added to estimator identity_weight for direct modes."""
+    l2_reg = 10.0
+    precon_damping = 1e-1
+
+    def model_fn(params, data):
+      x, y = data["x"], data["y"]
+      logits = x @ params["w"] + params["b"]
+      kfac_jax.register_squared_error_loss(logits, y, weight=0.5)
+      data_loss = 0.5 * jnp.mean(jnp.sum((logits - y) ** 2, axis=-1))
+      return data_loss + 0.5 * l2_reg * kfac_jax.utils.squared_norm(params)
+
+    rng = jax.random.PRNGKey(0)
+    data = {
+        "x": jax.random.normal(jax.random.PRNGKey(1), (4, 3)),
+        "y": jax.random.normal(jax.random.PRNGKey(2), (4, 2)),
+    }
+    params = {
+        "w": jax.random.normal(jax.random.PRNGKey(3), (3, 2)),
+        "b": jax.random.normal(jax.random.PRNGKey(4), (2,)),
+    }
+
+    opt = kfac_jax.Optimizer(
+        value_and_grad_func=jax.value_and_grad(model_fn),
+        l2_reg=l2_reg,
+        estimation_mode=estimation_mode,
+        layer_tag_to_block_ctor=dict(dense=kfac_jax.NaiveFull),
+        inverse_update_period=2,
+        learning_rate_schedule=lambda step: 1.0,
+        momentum_schedule=lambda step: 0.0,
+        damping_schedule=lambda step: precon_damping,
+        multi_device=False,
+        debug=True,
+        num_burnin_steps=0,
+    )
+    opt_state = opt.init(params, rng, data)
+
+    expected_identity_weight = (
+        l2_reg + precon_damping
+        if expect_l2_in_identity_weight
+        else precon_damping
+    )
+
+    recorded_weights: dict[str, list[float]] = {
+        "update_curvature_matrix_estimate": [],
+        "update_cache": [],
+        "multiply_matpower": [],
+    }
+    estimator_cls = type(opt._estimator)  # pylint: disable=protected-access
+
+    def _make_recorder(method_name: str):
+      orig_fn = getattr(estimator_cls, method_name)
+
+      def _wrapped(self_est, *args, **kwargs):
+        recorded_weights[method_name].append(float(kwargs["identity_weight"]))
+        return orig_fn(self_est, *args, **kwargs)
+
+      return _wrapped
+
+    step_key = jax.random.PRNGKey(5)
+    with (
+        mock.patch.object(
+            estimator_cls,
+            "update_curvature_matrix_estimate",
+            autospec=True,
+            side_effect=_make_recorder("update_curvature_matrix_estimate"),
+        ),
+        mock.patch.object(
+            estimator_cls,
+            "update_cache",
+            autospec=True,
+            side_effect=_make_recorder("update_cache"),
+        ),
+        mock.patch.object(
+            estimator_cls,
+            "multiply_matpower",
+            autospec=True,
+            side_effect=_make_recorder("multiply_matpower"),
+        ),
+    ):
+      new_params, new_opt_state, _ = opt.step(  # pyrefly: ignore[bad-unpacking]
+          params, opt_state, step_key, batch=data
+      )
+
+    for method_name, weights in recorded_weights.items():
+      self.assertNotEmpty(weights, msg=f"{method_name} was not called")
+      for weight in weights:
+        np.testing.assert_allclose(
+            weight,
+            expected_identity_weight,
+            rtol=1e-6,
+            err_msg=f"Wrong identity_weight in {method_name}",
+        )
+
+    # Numerically verify the cached inverse preconditioning step for direct
+    # modes using Sherman-Morrison: (g g^T + w I)^-1 g = g / (||g||^2 + w).
+    grads = jax.grad(model_fn)(params, data)
+    if not expect_l2_in_identity_weight:
+      grad_sq_norm = kfac_jax.utils.squared_norm(grads)
+      expected_precon_grads = kfac_jax.utils.scalar_div(
+          grads, grad_sq_norm + expected_identity_weight
+      )
+      expected_new_params = jax.tree_util.tree_map(
+          jnp.subtract, params, expected_precon_grads
+      )
+      self.assert_trees_all_close(
+          new_params, expected_new_params, rtol=1e-4, atol=1e-4
+      )
+
+    # Verify approximate quadratic model omits L2 reg R for direct modes and
+    # includes it otherwise, while exact quadratic model always includes R.
+    _, d_approx, r_approx, _ = opt._compute_approx_quad_model(  # pylint: disable=protected-access
+        new_opt_state, [grads], grads
+    )
+    if expect_l2_in_identity_weight:
+      np.testing.assert_allclose(r_approx, d_approx, rtol=1e-6)
+    else:
+      np.testing.assert_allclose(r_approx, np.zeros_like(d_approx), atol=1e-7)
+
+    _, d_exact, r_exact, _ = opt._compute_exact_quad_model(  # pylint: disable=protected-access
+        [grads], grads, (params, data), state=new_opt_state
+    )
+    np.testing.assert_allclose(r_exact, d_exact, rtol=1e-6)
+
+  def test_accounts_for_unregistered_loss_terms(self):
+    """Tests accounts_for_unregistered_loss_terms on BlockDiagonalCurvature."""
+    def model_fn(params, data):
+      x, y = data["x"], data["y"]
+      logits = x @ params["w"] + params["b"]
+      kfac_jax.register_squared_error_loss(logits, y, weight=0.5)
+      return 0.5 * jnp.mean(jnp.sum((logits - y) ** 2, axis=-1))
+
+    est_direct = kfac_jax.BlockDiagonalCurvature(
+        model_fn, default_estimation_mode="fisher_empirical_direct"
+    )
+    self.assertTrue(est_direct.accounts_for_unregistered_loss_terms())
+    self.assertTrue(
+        est_direct.accounts_for_unregistered_loss_terms(
+            "fisher_empirical_direct_synced"
+        )
+    )
+    for mode in (
+        "fisher_gradients",
+        "fisher_empirical",
+        "fisher_exact",
+        "fisher_curvature_prop",
+        "ggn_exact",
+        "ggn_curvature_prop",
+    ):
+      self.assertFalse(est_direct.accounts_for_unregistered_loss_terms(mode))
+
+    with self.assertRaisesRegex(ValueError, "Unsupported estimation mode"):
+      est_direct.accounts_for_unregistered_loss_terms("invalid_mode")
 
 
 
