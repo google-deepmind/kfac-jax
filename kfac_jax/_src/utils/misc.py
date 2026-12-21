@@ -64,7 +64,10 @@ def fake_element_from_iterator(
     # For some reason unknown to us, "yield from" can fail in certain
     # circumstances
     while True:
-      yield next(iterator)
+      try:
+        yield next(iterator)
+      except StopIteration:
+        return
   return fake_element, equivalent_iterator()
 
 
