@@ -127,5 +127,18 @@ class InPmapTest(absltest.TestCase):
     jax.pmap(f, axis_name="their_axis")(jnp.ones([jax.local_device_count()]))
 
 
+class FakeElementFromIteratorTest(absltest.TestCase):
+  """Test class for fake_element_from_iterator."""
+
+  def test_finite_iterator_terminates_cleanly(self):
+    items = [jnp.array([1.0, 2.0]), jnp.array([3.0, 4.0])]
+    fake, eq_it = kfac_jax.utils.fake_element_from_iterator(iter(items))
+    np.testing.assert_array_equal(fake, jnp.zeros([2]))
+    restored = list(eq_it)
+    self.assertLen(restored, 2)
+    for got, expected in zip(restored, items):
+      np.testing.assert_array_equal(got, expected)
+
+
 if __name__ == "__main__":
   absltest.main()
