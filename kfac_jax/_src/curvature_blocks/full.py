@@ -280,7 +280,7 @@ class Full(CurvatureBlock, abc.ABC):
           else:
             raise ValueError(f"Unsupported power: {power}")
 
-          state.cache[str(power)] = (scale ** power) * matrix
+          state.cache[str(power)] = (scale ** power) * matrix  # pyrefly: ignore[unsupported-operation]
 
     return state
 
